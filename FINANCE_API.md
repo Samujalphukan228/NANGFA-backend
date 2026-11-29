@@ -2,7 +2,8 @@
 
 The finance module lets an **accountant** (or the admin) create spending
 categories, record daily money movements, and get daily + cumulative profit,
-revenue and savings reports.
+revenue and savings reports. Entries can be marked as **pending** (pay-later)
+so money that will be paid later is recorded now and still shown separately.
 
 Base URL: `/api/finance`
 
@@ -37,6 +38,23 @@ Savings       = Final Profit − Personal Expense
   the client's formula exact. Change a category's kind if you want it treated
   differently.
 
+### Pending (pay-later) money
+
+Each entry also has a **status**:
+
+| Status | Meaning |
+|---|---|
+| `paid` | Money has already moved (default) |
+| `pending` | Recorded now, but the money will be paid later |
+
+The reports use the **accrual** view: a pending expense is still counted in
+`expenses` (the cost already happened), **and** the part not yet paid is also
+returned separately as `pendingExpenses`. So `pendingExpenses` is a **subset**
+of `expenses`, not an extra amount.
+
+When the payment is actually made, update the entry to `status: "paid"`; the
+`pendingExpenses` figure goes down and `paidAt` is filled in.
+
 Every report returns the values for the selected day **and** the cumulative
 amount from the beginning of the records up to that day.
 
@@ -53,6 +71,10 @@ amount from the beginning of the records up to that day.
 | `income` | Income that is not restaurant sale | Shown separately |
 
 Payment methods: `cash`, `upi`, `card`, `bank`, `credit`, `other`.
+
+Entry statuses: `paid` (default) or `pending` (pay-later). Creating an entry
+with `paymentMethod: "credit"` defaults to `pending` unless you pass `status`
+explicitly.
 
 ---
 
@@ -158,6 +180,44 @@ id or its name:
 { "category": "Gas", "amount": 950, "date": "2026-10-26" }
 ```
 
+### Buy now, pay later (pending expense)
+
+```json
+POST /api/finance/entries
+
+{
+  "date": "2026-10-26",
+  "category": "Chicken",
+  "amount": 2400,
+  "vendor": "Gupta Store",
+  "paymentMethod": "credit",
+  "status": "pending",
+  "dueDate": "2026-11-02",
+  "description": "Chicken for the week"
+}
+```
+
+`status` defaults to `pending` when `paymentMethod` is `credit` (send `status`
+to override it). `dueDate` is optional.
+
+The entry is counted in `expenses` right away and also in `pendingExpenses`
+until it is marked paid:
+
+```json
+PUT /api/finance/entries/:id
+
+{ "status": "paid", "paidAt": "2026-11-01" }
+```
+
+`paidAt` defaults to the entry date for new paid entries, and to today when an
+existing entry is marked paid.
+
+### List pending entries
+
+```
+GET /api/finance/entries?status=pending&kind=expense
+```
+
 ### Add many entries at once
 
 Useful for entering the whole day's spending in one request.
@@ -231,6 +291,8 @@ Response shape:
     "investment": 0,
     "otherIncome": 0,
     "entryCount": 12,
+    "pendingExpenses": 2400,
+    "pendingExpenseCount": 1,
     "categoryBreakdown": [
       { "categoryId": "...", "name": "Chicken", "kind": "expense", "amount": 2400, "count": 1 }
     ]
@@ -246,6 +308,8 @@ Response shape:
     "investment": 0,
     "otherIncome": 0,
     "entryCount": 0,
+    "pendingExpenses": 0,
+    "pendingExpenseCount": 0,
     "categoryBreakdown": []
   },
   "monthToDate": {},

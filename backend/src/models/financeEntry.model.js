@@ -11,6 +11,14 @@ export const FINANCE_PAYMENT_METHODS = [
 ];
 
 /**
+ * Whether the money has actually moved.
+ *
+ * paid    -> money already paid / received
+ * pending -> recorded now, but the money will move later (pay-later / credit)
+ */
+export const FINANCE_ENTRY_STATUSES = ["pending", "paid"];
+
+/**
  * A single finance transaction (expense, sale adjustment, personal expense,
  * investment or other income) recorded against a category.
  */
@@ -65,6 +73,23 @@ const financeEntrySchema = new mongoose.Schema({
         enum: FINANCE_PAYMENT_METHODS,
         default: "cash",
     },
+    // Whether the money has actually moved. Pending entries are still counted
+    // in expenses (accrual) and are also reported separately as unpaid.
+    status: {
+        type: String,
+        enum: FINANCE_ENTRY_STATUSES,
+        default: "paid",
+    },
+    // When a pending payment is expected (optional).
+    dueDate: {
+        type: Date,
+        default: null,
+    },
+    // When the money was actually paid (null while pending).
+    paidAt: {
+        type: Date,
+        default: null,
+    },
     reference: {
         type: String,
         trim: true,
@@ -85,12 +110,22 @@ financeEntrySchema.pre("validate", function (next) {
         day.setHours(0, 0, 0, 0);
         this.date = day;
     }
+
+    for (const field of ["dueDate", "paidAt"]) {
+        if (this[field]) {
+            const day = new Date(this[field]);
+            day.setHours(0, 0, 0, 0);
+            this[field] = day;
+        }
+    }
+
     next();
 });
 
 financeEntrySchema.index({ date: -1 });
 financeEntrySchema.index({ category: 1, date: -1 });
 financeEntrySchema.index({ categoryKind: 1, date: -1 });
+financeEntrySchema.index({ status: 1, date: -1 });
 
 export const financeEntryModel =
     mongoose.models.FinanceEntry ||

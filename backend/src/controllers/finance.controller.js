@@ -7,6 +7,7 @@ import {
 import {
     financeEntryModel,
     FINANCE_PAYMENT_METHODS,
+    FINANCE_ENTRY_STATUSES,
 } from "../models/financeEntry.model.js";
 import { revenueModel } from "../models/revenue.model.js";
 
@@ -128,7 +129,14 @@ const resolveCategory = async ({ categoryId, category }) => {
 // Report calculations
 // ---------------------------------------------------------------------------
 
-const buildTotals = ({ linkedSale = 0, linkedSaleOrders = 0, byKind = {}, entryCount = 0 }) => {
+const buildTotals = ({
+    linkedSale = 0,
+    linkedSaleOrders = 0,
+    byKind = {},
+    entryCount = 0,
+    pendingExpenses = 0,
+    pendingExpenseCount = 0,
+}) => {
     const sale = roundMoney(linkedSale);
     const saleAdjustments = roundMoney(byKind.sale_adjustment || 0);
     const finalSale = roundMoney(sale - saleAdjustments);
@@ -145,6 +153,8 @@ const buildTotals = ({ linkedSale = 0, linkedSaleOrders = 0, byKind = {}, entryC
         finalSale,
 
         // Profit formula: final profit = final sale - expenses
+        // NOTE: `expenses` uses the accrual view, so it already includes
+        // pending (pay-later) expenses. See `pendingExpenses` below.
         expenses,
         finalProfit,
 
@@ -155,6 +165,11 @@ const buildTotals = ({ linkedSale = 0, linkedSaleOrders = 0, byKind = {}, entryC
         // Informational, not part of the profit formula
         investment: roundMoney(byKind.investment || 0),
         otherIncome: roundMoney(byKind.income || 0),
+
+        // Part of `expenses` that has not been paid yet (kind = expense,
+        // status = pending). This is a subset, not an extra amount.
+        pendingExpenses: roundMoney(pendingExpenses),
+        pendingExpenseCount: Number(pendingExpenseCount) || 0,
 
         entryCount: Number(entryCount) || 0,
     };
@@ -178,7 +193,7 @@ const getTotalsBetween = async (startDate, endDateExclusive) => {
             { $match: match },
             {
                 $group: {
-                    _id: "$categoryKind",
+                    _id: { kind: "$categoryKind", status: "$status" },
                     amount: { $sum: "$amount" },
                     count: { $sum: 1 },
                 },
@@ -200,9 +215,22 @@ const getTotalsBetween = async (startDate, endDateExclusive) => {
 
     const byKind = {};
     let entryCount = 0;
+    let pendingExpenses = 0;
+    let pendingExpenseCount = 0;
+
     for (const row of kindAgg) {
-        byKind[row._id] = roundMoney(row.amount);
+        const kind = row._id?.kind || "expense";
+        // Entries created before `status` existed are treated as paid.
+        const status = row._id?.status || "paid";
+        const amount = roundMoney(row.amount);
+
+        byKind[kind] = roundMoney((byKind[kind] || 0) + amount);
         entryCount += row.count;
+
+        if (kind === "expense" && status === "pending") {
+            pendingExpenses = roundMoney(pendingExpenses + amount);
+            pendingExpenseCount += row.count;
+        }
     }
 
     const categoryBreakdown = categoryAgg.map((row) => ({
@@ -218,6 +246,8 @@ const getTotalsBetween = async (startDate, endDateExclusive) => {
         linkedSaleOrders: revenueAgg[0]?.orderCount || 0,
         byKind,
         entryCount,
+        pendingExpenses,
+        pendingExpenseCount,
     });
 
     return { ...totals, categoryBreakdown };
@@ -234,7 +264,7 @@ const buildDailySeries = async (startDate, endDateInclusive) => {
             .lean(),
         financeEntryModel
             .find(dateMatch)
-            .select("date categoryKind amount")
+            .select("date categoryKind amount status")
             .lean(),
     ]);
 
@@ -246,6 +276,8 @@ const buildDailySeries = async (startDate, endDateInclusive) => {
                 linkedSaleOrders: 0,
                 byKind: {},
                 entryCount: 0,
+                pendingExpenses: 0,
+                pendingExpenseCount: 0,
             });
         }
         return buckets.get(key);
@@ -259,9 +291,16 @@ const buildDailySeries = async (startDate, endDateInclusive) => {
 
     for (const entry of entries) {
         const bucket = getBucket(formatDateKey(entry.date));
-        bucket.byKind[entry.categoryKind] =
-            (bucket.byKind[entry.categoryKind] || 0) + (Number(entry.amount) || 0);
+        const kind = entry.categoryKind;
+        const amount = Number(entry.amount) || 0;
+
+        bucket.byKind[kind] = (bucket.byKind[kind] || 0) + amount;
         bucket.entryCount += 1;
+
+        if (kind === "expense" && entry.status === "pending") {
+            bucket.pendingExpenses += amount;
+            bucket.pendingExpenseCount += 1;
+        }
     }
 
     const series = [];
@@ -276,6 +315,8 @@ const buildDailySeries = async (startDate, endDateInclusive) => {
             linkedSaleOrders: 0,
             byKind: {},
             entryCount: 0,
+            pendingExpenses: 0,
+            pendingExpenseCount: 0,
         };
         series.push({ date: key, ...buildTotals(bucket) });
     }
@@ -624,6 +665,65 @@ const buildEntryPayload = async ({ body, category, actor, existing = null }) => 
         payload.paymentMethod = method;
     }
 
+    const normalizeStatus = (value) => {
+        const status = String(value).toLowerCase();
+        if (!FINANCE_ENTRY_STATUSES.includes(status)) {
+            throw new Error(
+                `Invalid status. Allowed: ${FINANCE_ENTRY_STATUSES.join(", ")}`
+            );
+        }
+        return status;
+    };
+
+    if (!existing) {
+        if (body.status !== undefined) {
+            payload.status = normalizeStatus(body.status);
+        } else {
+            // Buying on credit usually means "pay later".
+            const method = body.paymentMethod
+                ? String(body.paymentMethod).toLowerCase()
+                : "cash";
+            payload.status = method === "credit" ? "pending" : "paid";
+        }
+    } else if (body.status !== undefined) {
+        payload.status = normalizeStatus(body.status);
+    }
+
+    if (body.dueDate !== undefined) {
+        if (body.dueDate === null || body.dueDate === "") {
+            payload.dueDate = null;
+        } else {
+            const dueDate = parseDateOnly(body.dueDate);
+            if (!dueDate) throw new Error("Invalid dueDate");
+            payload.dueDate = dueDate;
+        }
+    }
+
+    if (body.paidAt !== undefined) {
+        if (body.paidAt === null || body.paidAt === "") {
+            payload.paidAt = null;
+        } else {
+            const paidAt = parseDateOnly(body.paidAt);
+            if (!paidAt) throw new Error("Invalid paidAt");
+            payload.paidAt = paidAt;
+        }
+    }
+
+    // Keep paidAt consistent with the final status:
+    // - pending  -> there is no payment date yet
+    // - paid new -> the entry date is the payment date
+    // - marked paid later -> today is the payment date
+    const finalStatus = payload.status || existing?.status || "paid";
+    if (finalStatus === "pending") {
+        payload.paidAt = null;
+    } else if (body.paidAt === undefined) {
+        if (!existing) {
+            payload.paidAt = payload.date;
+        } else if (payload.status === "paid" && !existing.paidAt) {
+            payload.paidAt = parseDateOnly();
+        }
+    }
+
     if (!existing) {
         payload.createdBy = actor.id;
         payload.createdByName = actor.name;
@@ -644,6 +744,7 @@ export const listFinanceEntries = async (req, res) => {
             endDate,
             categoryId,
             kind,
+            status,
             search,
         } = req.query;
 
@@ -682,6 +783,14 @@ export const listFinanceEntries = async (req, res) => {
             filter.categoryKind = kind;
         }
 
+        if (status) {
+            if (!FINANCE_ENTRY_STATUSES.includes(status)) {
+                return res.status(400).json({ success: false, message: "Invalid status" });
+            }
+            // Entries created before `status` existed are treated as paid.
+            filter.status = status === "paid" ? { $nin: ["pending"] } : "pending";
+        }
+
         if (search && String(search).trim()) {
             const pattern = new RegExp(escapeRegex(String(search).trim()), "i");
             filter.$or = [
@@ -711,7 +820,11 @@ export const listFinanceEntries = async (req, res) => {
             page: pageNumber,
             limit: pageSize,
             totalPages: Math.ceil(total / pageSize),
-            entries,
+            // Treat legacy entries (no status) as paid.
+            entries: entries.map((entry) => ({
+                ...entry,
+                status: entry.status || "paid",
+            })),
         });
     } catch (error) {
         console.error("listFinanceEntries error:", error);
@@ -740,7 +853,11 @@ export const getFinanceEntryById = async (req, res) => {
             });
         }
 
-        return res.status(200).json({ success: true, entry });
+        return res.status(200).json({
+            success: true,
+            // Treat legacy entries (no status) as paid.
+            entry: { ...entry.toObject(), status: entry.status || "paid" },
+        });
     } catch (error) {
         console.error("getFinanceEntryById error:", error);
         return res.status(500).json({
@@ -1296,11 +1413,14 @@ export const getFinanceMeta = async (req, res) => {
     return res.status(200).json({
         success: true,
         categoryKinds: FINANCE_CATEGORY_KINDS,
+        entryStatuses: FINANCE_ENTRY_STATUSES,
         paymentMethods: FINANCE_PAYMENT_METHODS,
         formulas: {
             finalSale: "linkedSale - saleAdjustments",
             finalProfit: "finalSale - expenses",
             savings: "finalProfit - personalExpense",
+            pendingExpenses:
+                "sum of expense entries whose status is 'pending' (already included in expenses)",
         },
         notes: {
             linkedSale:
@@ -1308,6 +1428,8 @@ export const getFinanceMeta = async (req, res) => {
             saleAdjustments:
                 "Entries whose category kind is 'sale_adjustment'.",
             expenses: "Entries whose category kind is 'expense'.",
+            pendingExpenses:
+                "Expense entries with status 'pending' (pay-later). They are recorded now and already counted in 'expenses' (accrual), and also reported separately as money still to be paid.",
             personalExpense:
                 "Entries whose category kind is 'personal_expense'.",
             investment:

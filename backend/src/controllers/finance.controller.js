@@ -94,12 +94,6 @@ const emitFinanceEvent = (req, event, payload) => {
 const escapeRegex = (value = "") =>
     String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-const parseAmount = (value) => {
-    const amount = Number(value);
-    if (!Number.isFinite(amount) || amount <= 0) return null;
-    return roundMoney(amount);
-};
-
 const isPlainObject = (value) =>
     value !== null && typeof value === "object" && !Array.isArray(value);
 
@@ -639,9 +633,11 @@ const buildEntryPayload = async ({ body, category, actor, existing = null }) => 
     }
 
     if (!existing || body.amount !== undefined) {
-        const amount = parseAmount(body.amount);
-        if (amount === null) throw new Error("Amount must be greater than 0");
-        payload.amount = amount;
+        const amount = Number(body.amount);
+        if (!Number.isFinite(amount) || amount < 0) {
+            throw new Error("Amount must be zero or greater");
+        }
+        payload.amount = roundMoney(amount);
     }
 
     if (category) {
@@ -714,6 +710,17 @@ const buildEntryPayload = async ({ body, category, actor, existing = null }) => 
     // - paid new -> the entry date is the payment date
     // - marked paid later -> today is the payment date
     const finalStatus = payload.status || existing?.status || "paid";
+
+    // Pending bills may be recorded before the vendor's price is known (0 is
+    // allowed). Once an entry is paid, it must have a real amount.
+    const finalAmount =
+        payload.amount !== undefined
+            ? payload.amount
+            : Number(existing?.amount) || 0;
+    if (finalStatus !== "pending" && finalAmount <= 0) {
+        throw new Error("Amount must be greater than 0");
+    }
+
     if (finalStatus === "pending") {
         payload.paidAt = null;
     } else if (body.paidAt === undefined) {
